@@ -205,6 +205,10 @@ android {
         testApplicationId 'org.futo.inputmethod.latin.tests'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = false
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
     }
 
     bundle {
@@ -251,7 +255,7 @@ android {
             signingConfig signingConfigs.debug
         }
         release {
-            minifyEnabled true
+            minifyEnabled false
             shrinkResources false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             signingConfig releaseSigning
@@ -368,7 +372,7 @@ android {
     }
 
     aaptOptions {
-        noCompress 'dict'
+        noCompress 'dict', 'tzf', 'onnx', 'tpar'
     }
 
     packagingOptions {
@@ -377,7 +381,7 @@ android {
         }
     }
 
-    ndkVersion '28.2.13676358'
+    ndkVersion '27.2.12479018'
     externalNativeBuild {
         cmake {
             path 'native/jni/CMakeLists.txt'

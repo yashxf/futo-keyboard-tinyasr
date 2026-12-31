@@ -1,19 +1,15 @@
 package org.futo.voiceinput.shared
 
-import org.futo.voiceinput.shared.types.ModelBuiltInAsset
 import org.futo.voiceinput.shared.types.ModelDownloadable
 import org.futo.voiceinput.shared.types.ModelLoader
+import org.futo.voiceinput.shared.types.ModelTinyAsrBuiltIn
 
-val BUILTIN_ENGLISH_MODEL: ModelLoader = ModelBuiltInAsset(
-    name = R.string.tiny_en_name,
-    ggmlFile = "tiny_en_acft_q8_0.bin.not.tflite"
+val BUILTIN_ENGLISH_MODEL: ModelLoader = ModelTinyAsrBuiltIn(
+    name = R.string.tiny_en_name
 )
 
 val ENGLISH_MODELS: List<ModelLoader> = listOf(
-    ModelBuiltInAsset(
-        name = R.string.tiny_en_name,
-        ggmlFile = "tiny_en_acft_q8_0.bin.not.tflite"
-    ),
+    BUILTIN_ENGLISH_MODEL,
 
     ModelDownloadable(
         name = R.string.base_en_name,

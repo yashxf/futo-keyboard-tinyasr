@@ -2,7 +2,9 @@ package org.futo.voiceinput.shared.types
 
 import android.content.Context
 import androidx.annotation.StringRes
+import org.futo.voiceinput.shared.ggml.DecodingMode
 import org.futo.voiceinput.shared.ggml.WhisperGGML
+import org.futo.voiceinput.shared.tinyasr.TinyAsrModel
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
@@ -31,6 +33,21 @@ private fun loadMappedFile(context: Context, filePath: String): MappedByteBuffer
     }
 }
 
+interface SpeechModel {
+    suspend fun infer(
+        samples: FloatArray,
+        prompt: String,
+        languages: Array<String>,
+        bailLanguages: Array<String>,
+        decodingMode: DecodingMode,
+        suppressNonSpeechTokens: Boolean,
+        partialResultCallback: (String) -> Unit
+    ): String
+
+    fun cancel()
+    suspend fun close()
+}
+
 // Maybe add `val languages: Set<Language>`
 interface ModelLoader {
     @get:StringRes
@@ -39,9 +56,21 @@ interface ModelLoader {
     fun exists(context: Context): Boolean
     fun getRequiredDownloadList(context: Context): List<String>
 
-    fun loadGGML(context: Context): WhisperGGML
+    fun loadGGML(context: Context): SpeechModel
 
     fun key(context: Context): Any
+}
+
+internal class ModelTinyAsrBuiltIn(
+    override val name: Int
+) : ModelLoader {
+    override fun exists(context: Context): Boolean = true
+
+    override fun getRequiredDownloadList(context: Context): List<String> = listOf()
+
+    override fun loadGGML(context: Context): SpeechModel = TinyAsrModel(context)
+
+    override fun key(context: Context): Any = "BuiltInTinyAsrEnFa"
 }
 
 internal class ModelBuiltInAsset(
@@ -56,7 +85,7 @@ internal class ModelBuiltInAsset(
         return listOf()
     }
 
-    override fun loadGGML(context: Context): WhisperGGML {
+    override fun loadGGML(context: Context): SpeechModel {
         val file = loadMappedFile(context, ggmlFile)
         return WhisperGGML(file)
     }
@@ -97,7 +126,7 @@ internal class ModelDownloadable(
         }
     }
 
-    override fun loadGGML(context: Context): WhisperGGML {
+    override fun loadGGML(context: Context): SpeechModel {
         val file = context.tryOpenDownloadedModel(ggmlFile)
         return WhisperGGML(file)
     }
@@ -119,7 +148,7 @@ public class ModelFileFile(
         return listOf()
     }
 
-    override fun loadGGML(context: Context): WhisperGGML {
+    override fun loadGGML(context: Context): SpeechModel {
         val file = tryOpenDownloadedModel(file)
         return WhisperGGML(file)
     }

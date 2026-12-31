@@ -1,1 +1,2 @@
 -keep class org.futo.voiceinput.shared.ggml.WhisperGGML
+-keep class org.futo.voiceinput.shared.tinyasr.TinyAsrEngine { *; }

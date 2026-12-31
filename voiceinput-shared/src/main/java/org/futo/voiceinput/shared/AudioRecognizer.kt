@@ -26,17 +26,22 @@ import com.konovalov.vad.models.VadModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import org.futo.voiceinput.shared.ggml.InferenceCancelledException
 import org.futo.voiceinput.shared.ggml.InvalidModelException
+import org.futo.voiceinput.shared.tinyasr.TinyAsrModel
+import org.futo.voiceinput.shared.tinyasr.TinyAsrStreamSession
+import org.futo.voiceinput.shared.tinyasr.tinyAsrInferenceContext
 import org.futo.voiceinput.shared.types.AudioRecognizerListener
 import org.futo.voiceinput.shared.types.InferenceState
 import org.futo.voiceinput.shared.types.Language
 import org.futo.voiceinput.shared.types.MagnitudeState
 import org.futo.voiceinput.shared.types.ModelInferenceCallback
 import org.futo.voiceinput.shared.types.ModelLoader
+import org.futo.voiceinput.shared.types.ModelTinyAsrBuiltIn
 import org.futo.voiceinput.shared.ui.MicrophoneDeviceState
 import org.futo.voiceinput.shared.whisper.DecodingConfiguration
 import org.futo.voiceinput.shared.whisper.ModelManager
@@ -106,11 +111,15 @@ class AudioRecognizer(
 
     private val canExpandSpace = settings.recordingConfiguration.canExpandSpace
     private val useVAD = settings.recordingConfiguration.useVADAutoStop
+    private val isTinyAsrStreaming = settings.modelRunConfiguration.primaryModel is ModelTinyAsrBuiltIn
 
     private var floatSamples: FloatBuffer = FloatBuffer.allocate(16000 * 30)
+    private var samplesRecorded: Long = 0L
     private var recorderJob: Job? = null
     private var modelJob: Job? = null
     private var loadModelJob: Job? = null
+    private var streamChannel: Channel<FloatArray>? = null
+    private var streamingJob: Job? = null
 
     private var focusRequest: AudioFocusRequest? = null
 
@@ -223,6 +232,10 @@ class AudioRecognizer(
         recorder = null
 
         modelJob?.cancel()
+        streamChannel?.close()
+        streamChannel = null
+        streamingJob?.cancel()
+        streamingJob = null
         isRecording = false
 
         modelRunner.cancelAll()
@@ -333,9 +346,9 @@ class AudioRecognizer(
             if (nRead <= 0) break
             yield()
 
-            var isRunningOutOfSpace = (floatSamples.remaining() < nRead.coerceAtLeast(1600)) && !expandSpaceIfAllowed()
+            var isRunningOutOfSpace = !isTinyAsrStreaming && (floatSamples.remaining() < nRead.coerceAtLeast(1600)) && !expandSpaceIfAllowed()
 
-            val hasNotTalkedRecently = hasTalked && (numConsecutiveNonSpeech > 66) && useVAD
+            val hasNotTalkedRecently = hasTalked && (numConsecutiveNonSpeech > 50) && useVAD
             if (isRunningOutOfSpace || hasNotTalkedRecently) {
                 yield()
                 withContext(Dispatchers.Main) {
@@ -374,11 +387,17 @@ class AudioRecognizer(
                 }
             }
 
-            floatSamples.put(samples.sliceArray(0 until nRead).map { it.toFloat() / Short.MAX_VALUE.toFloat() }.toFloatArray())
+            val chunk = FloatArray(nRead) { i -> samples[i].toFloat() / Short.MAX_VALUE.toFloat() }
+            samplesRecorded += nRead
+            if (isTinyAsrStreaming) {
+                streamChannel?.trySend(chunk)
+            } else {
+                floatSamples.put(chunk)
+            }
 
             // Don't set hasTalked if the start sound may still be playing, otherwise on some
             // devices the rms just explodes and `hasTalked` is always true
-            val startSoundPassed = (floatSamples.position() > 16000 * 0.6)
+            val startSoundPassed = (samplesRecorded > 16000 * 0.6)
             if (!startSoundPassed) {
                 numConsecutiveSpeech = 0
                 numConsecutiveNonSpeech = 0
@@ -396,7 +415,7 @@ class AudioRecognizer(
             }
 
             // Check if mic is blocked
-            val blockCheckTimePassed = (floatSamples.position() > 2 * 16000) // two seconds
+            val blockCheckTimePassed = (samplesRecorded > 2 * 16000) // two seconds
             if (!anyNoiseAtAll && canMicBeBlocked && blockCheckTimePassed) {
                 isMicBlocked = true
             }
@@ -424,14 +443,20 @@ class AudioRecognizer(
                     samples, 0, 1600, AudioRecord.READ_NON_BLOCKING
                 )
                 if (nRead2 > 0) {
-                    if (floatSamples.remaining() < nRead2 && !expandSpaceIfAllowed()) {
-                        yield()
-                        withContext(Dispatchers.Main) {
-                            finish()
+                    val chunk2 = FloatArray(nRead2) { i -> samples[i].toFloat() / Short.MAX_VALUE.toFloat() }
+                    samplesRecorded += nRead2
+                    if (isTinyAsrStreaming) {
+                        streamChannel?.trySend(chunk2)
+                    } else {
+                        if (floatSamples.remaining() < nRead2 && !expandSpaceIfAllowed()) {
+                            yield()
+                            withContext(Dispatchers.Main) {
+                                finish()
+                            }
+                            break
                         }
-                        break
+                        floatSamples.put(chunk2)
                     }
-                    floatSamples.put(samples.sliceArray(0 until nRead2).map { it.toFloat() / Short.MAX_VALUE.toFloat() }.toFloatArray())
                 } else {
                     break
                 }
@@ -498,10 +523,66 @@ class AudioRecognizer(
     }
 
     private fun startRecording() {
+        samplesRecorded = 0L
+        if (isTinyAsrStreaming) {
+            val ch = Channel<FloatArray>(Channel.UNLIMITED)
+            streamChannel = ch
+            streamingJob = lifecycleScope.launch(tinyAsrInferenceContext) {
+                var streamSession: TinyAsrStreamSession? = null
+                var lastEmitted = ""
+                var eouSent = false
+                try {
+                    val model = try {
+                        modelManager.obtainModel(settings.modelRunConfiguration.primaryModel) as TinyAsrModel
+                    } catch (_: InvalidModelException) {
+                        withContext(Dispatchers.Main) {
+                            reset()
+                            listener.modelLoadingFailed()
+                        }
+                        return@launch
+                    }
+                    streamSession = model.createStreamSession("en")
+                    if (!streamSession.isOpen()) {
+                        withContext(Dispatchers.Main) {
+                            reset()
+                            listener.modelLoadingFailed()
+                        }
+                        return@launch
+                    }
+                    for (chunk in ch) {
+                        yield()
+                        val live = streamSession.push(chunk)
+                        if (live.isNotEmpty() && live != lastEmitted) {
+                            lastEmitted = live
+                            withContext(Dispatchers.Main) {
+                                listener.partialResult(live)
+                            }
+                        }
+                        if (streamSession.eouDetected && !eouSent && live.isNotEmpty() && samplesRecorded > 16000L * 0.6) {
+                            eouSent = true
+                            withContext(Dispatchers.Main) {
+                                if (isRecording) finish()
+                            }
+                        }
+                    }
+                    val finalText = streamSession.finish()
+                    withContext(Dispatchers.Main) {
+                        listener.finished(finalText)
+                    }
+                } finally {
+                    streamSession?.close()
+                }
+            }
+        }
+
         val device = try {
             createRecorderAndJob(settings.recordingConfiguration.preferBluetoothMic)
         } catch (e: SecurityException) {
             // It's possible we may have lost permission, so let's just ask for permission again
+            streamChannel?.close()
+            streamChannel = null
+            streamingJob?.cancel()
+            streamingJob = null
             clearCommunicationDevice()
             requestPermission()
             return
@@ -511,14 +592,16 @@ class AudioRecognizer(
 
         listener.recordingStarted(device)
 
-        loadModelJob = lifecycleScope.launch {
-            withContext(Dispatchers.Default) {
-                try {
-                    preloadModels()
-                } catch(_: InvalidModelException) {
-                    withContext(Dispatchers.Main) {
-                        reset()
-                        listener.modelLoadingFailed()
+        if (!isTinyAsrStreaming) {
+            loadModelJob = lifecycleScope.launch {
+                withContext(Dispatchers.Default) {
+                    try {
+                        preloadModels()
+                    } catch(_: InvalidModelException) {
+                        withContext(Dispatchers.Main) {
+                            reset()
+                            listener.modelLoadingFailed()
+                        }
                     }
                 }
             }
@@ -589,9 +672,14 @@ class AudioRecognizer(
 
         listener.processing()
 
-        modelJob = lifecycleScope.launch {
-            withContext(Dispatchers.Default) {
-                runModel()
+        if (isTinyAsrStreaming) {
+            streamChannel?.close()
+            streamChannel = null
+        } else {
+            modelJob = lifecycleScope.launch {
+                withContext(Dispatchers.Default) {
+                    runModel()
+                }
             }
         }
     }
