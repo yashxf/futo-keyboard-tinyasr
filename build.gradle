@@ -180,6 +180,18 @@ tasks.register('updateContributors') {
 }
 
 preBuild.dependsOn updateLocales
+preBuild.doFirst {
+    [
+        'java/assets/futo-swipe/honorable_sturgeon/model_fp32.pte',
+        'java/assets/futo-swipe/hungry_jellyfish/context_lm.pte',
+        'java/assets/futo-swipe/magic_macaw/model_fp32.pte',
+    ].each { path ->
+        def f = file(path)
+        if (!f.exists() || f.length() < 1024L) {
+            throw new GradleException("Missing or unexpanded Git LFS asset: $path (size=${f.exists() ? f.length() : 0})")
+        }
+    }
+}
 
 android {
     namespace 'org.futo.inputmethod.latin'
